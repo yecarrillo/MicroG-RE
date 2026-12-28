@@ -89,6 +89,41 @@ fun Context.sendAccountActionNotification(account: Account, action: UserSatisfyR
 
 }
 
+@RequiresApi(21)
+fun Context.sendAccountUnsupportedNotification(account: Account, reason: NoResolutionReason) {
+    Log.d(TAG, "sendAccountUnsupportedNotification: reason=$reason")
+
+    registerAccountNotificationChannel()
+
+    val contentResId = when (reason) {
+        NoResolutionReason.SUPERVISION_DEVICE_MANAGEMENT_NOT_SUPPORTED ->
+            R.string.auth_action_supervised_account_unsupported_content
+        NoResolutionReason.THIRD_PARTY_DEVICE_MANAGEMENT_NOT_SUPPORTED ->
+            R.string.auth_action_third_party_dm_unsupported_content
+        NoResolutionReason.ADVANCED_DEVICE_MANAGEMENT_NOT_SUPPORTED ->
+            R.string.auth_action_advanced_dm_unsupported_content
+    }
+    val contentText = getString(contentResId)
+
+    val notification: Notification =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_manage_accounts)
+            .setSound(null)
+            .setContentTitle(getString(R.string.auth_action_unsupported_notification_title))
+            .setContentText(contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
+            .setSubText(account.name)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .build()
+
+    if (ActivityCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+        PackageManager.PERMISSION_GRANTED
+    ) {
+        NotificationManagerCompat.from(this).notify(account.hashCode(), notification)
+    }
+}
+
 fun Context.registerAccountNotificationChannel() {
     if (SDK_INT >= 26) {
         val channel = NotificationChannel(
@@ -105,5 +140,6 @@ fun Context.registerAccountNotificationChannel() {
 }
 
 fun Context.cancelAccountNotificationChannel(account: Account) {
+    NoResolutionState.clear(account.name)
     NotificationManagerCompat.from(this).cancel(account.hashCode())
 }

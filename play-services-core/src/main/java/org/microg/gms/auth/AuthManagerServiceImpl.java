@@ -191,6 +191,9 @@ public class AuthManagerServiceImpl extends IAuthManagerService.Stub {
                 result.putParcelable(KEY_USER_RECOVERY_INTENT, UnpackingRedirectActivity.createIntent(context, pi));
                 result.putParcelable(KEY_USER_RECOVERY_PENDING_INTENT, pi);
             }
+        } catch (AuthManager.AuthResolutionException e) {
+            Log.w(TAG, e);
+            result.putString(KEY_ERROR, e.getErrorName());
         } catch (IOException e) {
             Log.w(TAG, e);
             result.putString(KEY_ERROR, "NetworkError");

@@ -37,6 +37,15 @@ const val DEVICE_MANAGEMENT_REQUIRED = "DeviceManagementRequired"
 const val DEVICE_MANAGEMENT_ADMIN_PENDING_APPROVAL = "DeviceManagementAdminPendingApproval"
 
 /**
+ * Indicates that the user's account requires third-party device management or supervision
+ * (for example, a Google Family Link supervised account with ErrorCode=SupervisionDM).
+ * This is not supported by microG.
+ */
+const val THIRD_PARTY_DEVICE_MANAGEMENT_REQUIRED = "ThirdPartyDeviceManagementRequired"
+
+const val ERROR_CODE_SUPERVISION_DM = "SupervisionDM"
+
+/**
  * Indicates that the token stored on the device is no longer valid.
  */
 const val BAD_AUTHENTICATION = "BadAuthentication"
@@ -44,6 +53,30 @@ const val BAD_AUTHENTICATION = "BadAuthentication"
 const val SERVER_ERROR = "Error 500"
 
 const val TAG = "GmsAccountErrorResolve"
+
+data class AuthErrorDetails(val error: String?, val errorCode: String?)
+
+/**
+ * Extracts `Error` and `ErrorCode` values from a key-value auth error response body.
+ */
+fun parseAuthErrorResponse(message: String): AuthErrorDetails {
+    var error: String? = null
+    var errorCode: String? = null
+    for (rawLine in message.lineSequence()) {
+        val line = rawLine.trim()
+        if (line.isEmpty()) continue
+        val parts = line.split("=", limit = 2)
+        if (parts.size == 2) {
+            val key = parts[0].trim()
+            val value = parts[1].trim()
+            when (key) {
+                "Error" -> if (error == null && value.isNotEmpty()) error = value
+                "ErrorCode" -> if (errorCode == null && value.isNotEmpty()) errorCode = value
+            }
+        }
+    }
+    return AuthErrorDetails(error, errorCode)
+}
 
 /**
  * Limits cryptauth sync keys calls, as apps keep requesting tokens while the server keeps
@@ -67,14 +100,111 @@ private object CryptAuthAttempts {
 }
 
 /**
+ * Caches recent unresolvable auth errors per account to stop tight client retry loops
+ * from hammering Google's auth endpoint and to rate-limit user notifications.
+ */
+internal object NoResolutionState {
+    const val BACKOFF_WINDOW_MILLIS = 5 * 60 * 1000L
+    const val NOTIFICATION_COOLDOWN_MILLIS = 24 * 60 * 60 * 1000L
+
+    internal data class Entry(
+        val rawMessage: String,
+        val errorName: String,
+        val reason: NoResolutionReason,
+        val recordedAtMillis: Long
+    )
+
+    private val entries = mutableMapOf<String, Entry>()
+    private val lastNotifiedAt = mutableMapOf<String, Long>()
+
+    @Synchronized
+    fun recordFailure(
+        accountName: String,
+        rawMessage: String,
+        errorName: String,
+        reason: NoResolutionReason,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        val existing = entries[accountName]
+        if (existing != null &&
+            existing.rawMessage == rawMessage &&
+            nowMillis >= existing.recordedAtMillis &&
+            nowMillis - existing.recordedAtMillis < BACKOFF_WINDOW_MILLIS
+        ) {
+            return
+        }
+        entries[accountName] = Entry(rawMessage, errorName, reason, nowMillis)
+    }
+
+    @Synchronized
+    fun getActiveFailure(
+        accountName: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Entry? {
+        val entry = entries[accountName] ?: return null
+        if (nowMillis < entry.recordedAtMillis || nowMillis - entry.recordedAtMillis >= BACKOFF_WINDOW_MILLIS) {
+            entries.remove(accountName)
+            return null
+        }
+        return entry
+    }
+
+    @Synchronized
+    fun shouldNotify(
+        accountName: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean {
+        val last = lastNotifiedAt[accountName]
+        if (last != null && nowMillis >= last && nowMillis - last < NOTIFICATION_COOLDOWN_MILLIS) {
+            return false
+        }
+        lastNotifiedAt[accountName] = nowMillis
+        return true
+    }
+
+    @Synchronized
+    fun clear(accountName: String) {
+        entries.remove(accountName)
+        lastNotifiedAt.remove(accountName)
+    }
+}
+
+fun recordNoResolutionFailure(
+    accountName: String,
+    rawMessage: String,
+    errorName: String,
+    reason: NoResolutionReason
+) {
+    NoResolutionState.recordFailure(accountName, rawMessage, errorName, reason)
+}
+
+fun getActiveNoResolutionRawMessage(accountName: String): String? =
+    NoResolutionState.getActiveFailure(accountName)?.rawMessage
+
+fun clearNoResolutionState(accountName: String) {
+    NoResolutionState.clear(accountName)
+}
+
+/**
  * @return `null` if it is unknown how to resolve the problem, an
  * appropriate `Resolution` otherwise
  */
-fun Context.resolveAuthErrorMessage(s: String): Resolution? = if (s.startsWith("Error=")) {
-    resolveAuthErrorMessage(s.drop("Error=".length))
-} else if (s.contains(SERVER_ERROR)) {
+fun Context.resolveAuthErrorMessage(s: String): Resolution? {
+    val details = parseAuthErrorResponse(s)
+    val errorName = details.error ?: s.trim()
+    val resolution = resolveAuthErrorDetails(errorName, details.errorCode, s)
+    val codeSuffix = details.errorCode?.let { " (errorCode=$it)" } ?: ""
+    Log.d(TAG, "Error was: $errorName$codeSuffix. Diagnosis: $resolution.")
+    return resolution
+}
+
+internal fun Context.resolveAuthErrorDetails(
+    errorName: String,
+    errorCode: String?,
+    rawMessage: String = errorName
+): Resolution? = if (rawMessage.contains(SERVER_ERROR)) {
     Reauthenticate
-} else when (s) {
+} else when (errorName) {
     DEVICE_MANAGEMENT_SCREENLOCK_REQUIRED -> listOf(
         Requirement.ENABLE_CHECKIN,
         Requirement.ENABLE_GCM,
@@ -95,10 +225,17 @@ fun Context.resolveAuthErrorMessage(s: String): Resolution? = if (s.startsWith("
     DEVICE_MANAGEMENT_ADMIN_PENDING_APPROVAL, DEVICE_MANAGEMENT_REQUIRED ->
         NoResolution(NoResolutionReason.ADVANCED_DEVICE_MANAGEMENT_NOT_SUPPORTED)
 
+    THIRD_PARTY_DEVICE_MANAGEMENT_REQUIRED ->
+        if (errorCode == ERROR_CODE_SUPERVISION_DM) {
+            NoResolution(NoResolutionReason.SUPERVISION_DEVICE_MANAGEMENT_NOT_SUPPORTED)
+        } else {
+            NoResolution(NoResolutionReason.THIRD_PARTY_DEVICE_MANAGEMENT_NOT_SUPPORTED)
+        }
+
     BAD_AUTHENTICATION -> Reauthenticate
 
     else -> null
-}.also { Log.d(TAG, "Error was: $s. Diagnosis: $it.") }
+}
 
 fun Context.checkRequirementSatisfied(requirement: Requirement): Boolean = when (requirement) {
     Requirement.ENABLE_CHECKIN -> isCheckinEnabled()
@@ -149,7 +286,7 @@ fun <T> Resolution.initiateFromBackgroundBlocking(context: Context, account: Acc
             return retryFunction.run()
         }
         is NoResolution -> {
-            Log.w(TAG, "This account cannot be used with microG due to $reason")
+            handleNoResolution(context, account, this)
             return null
         }
         is UserSatisfyRequirements -> {
@@ -183,7 +320,7 @@ fun <T> Resolution.initiateFromForegroundBlocking(context: Context, account: Acc
             return retryFunction.run()
         }
         is NoResolution -> {
-            Log.w(TAG, "This account cannot be used with microG due to $reason")
+            handleNoResolution(context, account, this)
             return null
         }
         is UserSatisfyRequirements -> {
@@ -204,6 +341,17 @@ fun <T> Resolution.initiateFromForegroundBlocking(context: Context, account: Acc
             }
             return null
         }
+    }
+}
+
+private fun handleNoResolution(context: Context, account: Account, resolution: NoResolution) {
+    if (NoResolutionState.shouldNotify(account.name)) {
+        Log.w(TAG, "This account cannot be used with microG due to ${resolution.reason}")
+        if (SDK_INT >= 21) {
+            context.sendAccountUnsupportedNotification(account, resolution.reason)
+        }
+    } else {
+        Log.d(TAG, "Suppressing repeated unsupported-account notification for ${resolution.reason}")
     }
 }
 

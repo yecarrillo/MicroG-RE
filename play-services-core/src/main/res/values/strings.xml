@@ -53,6 +53,10 @@ This can take a couple of minutes."</string>
     <string name="auth_action_notification_content">Your Google account needs additional setup.</string>
 
     <string name="auth_action_reauth_notification_title">Account action required</string>
+    <string name="auth_action_unsupported_notification_title">Account not supported</string>
+    <string name="auth_action_supervised_account_unsupported_content">Supervised Google accounts (Family Link) require device management and are not supported by microG.</string>
+    <string name="auth_action_third_party_dm_unsupported_content">This Google account requires third-party device management and is not supported by microG.</string>
+    <string name="auth_action_advanced_dm_unsupported_content">This Google account requires advanced device management and is not supported by microG.</string>
     <string name="auth_action_activity_header">Finish setting up your Google account</string>
     <string name="auth_action_activity_explanation">Complete the following steps to be able to use your Google account %s on this device.</string>
     <string name="auth_action_step_enable_checkin">Enable device registration</string>

@@ -39,5 +39,7 @@ data object Reauthenticate : Resolution()
 data class NoResolution(val reason: NoResolutionReason) : Resolution()
 
 enum class NoResolutionReason {
-    ADVANCED_DEVICE_MANAGEMENT_NOT_SUPPORTED
+    ADVANCED_DEVICE_MANAGEMENT_NOT_SUPPORTED,
+    THIRD_PARTY_DEVICE_MANAGEMENT_NOT_SUPPORTED,
+    SUPERVISION_DEVICE_MANAGEMENT_NOT_SUPPORTED
 }

@@ -16,7 +16,9 @@ import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import com.google.android.gms.common.Scopes;
+import org.microg.gms.accountaction.AuthErrorDetails;
 import org.microg.gms.accountaction.ErrorResolverKt;
+import org.microg.gms.accountaction.NoResolution;
 import org.microg.gms.accountaction.Resolution;
 import org.microg.gms.common.Constants;
 import org.microg.gms.common.NotOkayException;
@@ -291,29 +293,31 @@ public class AuthManager {
         }
     }
 
+    public static class AuthResolutionException extends IOException {
+        private final String errorName;
+        private final NoResolution resolution;
+
+        public AuthResolutionException(String errorName, NoResolution resolution, Throwable cause) {
+            super(cause);
+            this.errorName = errorName;
+            this.resolution = resolution;
+        }
+
+        public String getErrorName() {
+            return errorName;
+        }
+
+        public NoResolution getResolution() {
+            return resolution;
+        }
+    }
+
     @NonNull
     public AuthResponse requestAuthWithBackgroundResolution(boolean legacy) throws IOException {
         try {
             return requestAuth(legacy);
         } catch (NotOkayException e) {
-            if (e.getMessage() != null) {
-                Resolution errorResolution = ErrorResolverKt.resolveAuthErrorMessage(context, e.getMessage());
-                if (errorResolution != null) {
-                    AuthResponse response = ErrorResolverKt.initiateFromBackgroundBlocking(
-                            errorResolution,
-                            context,
-                            getAccount(),
-                            // infinite loop is prevented
-                            () -> requestAuth(legacy)
-                    );
-                    if (response == null) throw new IOException(e);
-                    return response;
-                } else {
-                    throw new IOException(e);
-                }
-            } else {
-                throw new IOException(e);
-            }
+            return handleNotOkayException(e, false, legacy);
         }
     }
 
@@ -322,25 +326,36 @@ public class AuthManager {
         try {
             return requestAuth(legacy);
         } catch (NotOkayException e) {
-            if (e.getMessage() != null) {
-                Resolution errorResolution = ErrorResolverKt.resolveAuthErrorMessage(context, e.getMessage());
-                if (errorResolution != null) {
-                    AuthResponse response = ErrorResolverKt.initiateFromForegroundBlocking(
-                            errorResolution,
-                            context,
-                            getAccount(),
-                            // infinite loop is prevented
-                            () -> requestAuth(legacy)
-                    );
-                    if (response == null) throw new IOException(e);
-                    return response;
-                } else {
-                    throw new IOException(e);
-                }
-            } else {
-                throw new IOException(e);
-            }
+            return handleNotOkayException(e, true, legacy);
         }
+    }
+
+    @NonNull
+    private AuthResponse handleNotOkayException(NotOkayException e, boolean foreground, boolean legacy) throws IOException {
+        if (e.getMessage() == null) {
+            throw new IOException(e);
+        }
+        Resolution errorResolution = ErrorResolverKt.resolveAuthErrorMessage(context, e.getMessage());
+        if (errorResolution == null) {
+            throw new IOException(e);
+        }
+        if (errorResolution instanceof NoResolution) {
+            NoResolution noResolution = (NoResolution) errorResolution;
+            AuthErrorDetails details = ErrorResolverKt.parseAuthErrorResponse(e.getMessage());
+            String errorName = details.getError() != null ? details.getError() : e.getMessage().trim();
+            ErrorResolverKt.recordNoResolutionFailure(accountName, e.getMessage(), errorName, noResolution.getReason());
+            if (foreground) {
+                ErrorResolverKt.initiateFromForegroundBlocking(noResolution, context, getAccount(), () -> requestAuth(legacy));
+            } else {
+                ErrorResolverKt.initiateFromBackgroundBlocking(noResolution, context, getAccount(), () -> requestAuth(legacy));
+            }
+            throw new AuthResolutionException(errorName, noResolution, e);
+        }
+        AuthResponse response = foreground
+                ? ErrorResolverKt.initiateFromForegroundBlocking(errorResolution, context, getAccount(), () -> requestAuth(legacy))
+                : ErrorResolverKt.initiateFromBackgroundBlocking(errorResolution, context, getAccount(), () -> requestAuth(legacy));
+        if (response == null) throw new IOException(e);
+        return response;
     }
 
     // RE changes start
@@ -383,6 +398,10 @@ public class AuthManager {
                 return response;
             }
         }
+        String cachedNoResolutionError = ErrorResolverKt.getActiveNoResolutionRawMessage(accountName);
+        if (cachedNoResolutionError != null) {
+            throw new NotOkayException(cachedNoResolutionError);
+        }
         AuthRequest request = new AuthRequest().fromContext(context)
                 .source("android")
                 // Resolve metadata from the installed package before using its remote alias.
@@ -419,6 +438,7 @@ public class AuthManager {
             request.app(Constants.GOOGLE_GMS_PACKAGE_NAME, Constants.GMS_PACKAGE_SIGNATURE_SHA1);
         }
         AuthResponse response = request.getResponse();
+        ErrorResolverKt.clearNoResolutionState(accountName);
         if (!isPermitted() && !isTrustGooglePermitted(context)) {
             response.auth = null;
         } else {

@@ -19,7 +19,9 @@ import android.util.Base64;
 import android.util.Log;
 
 import com.google.android.gms.common.internal.CertData;
+import org.microg.gms.accountaction.AuthErrorDetails;
 import org.microg.gms.accountaction.ErrorResolverKt;
+import org.microg.gms.accountaction.NoResolution;
 import org.microg.gms.accountaction.Reauthenticate;
 import org.microg.gms.accountaction.Resolution;
 import org.microg.gms.auth.*;
@@ -197,6 +199,19 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
                 Resolution errorResolution = ErrorResolverKt.resolveAuthErrorMessage(context, e.getMessage());
                 if (errorResolution instanceof Reauthenticate) {
                     throw new ReauthenticationRequiredException(e);
+                }
+                if (errorResolution instanceof NoResolution) {
+                    NoResolution noResolution = (NoResolution) errorResolution;
+                    AuthErrorDetails details = ErrorResolverKt.parseAuthErrorResponse(e.getMessage());
+                    String errorName = details.getError() != null ? details.getError() : e.getMessage().trim();
+                    ErrorResolverKt.recordNoResolutionFailure(account.name, e.getMessage(), errorName, noResolution.getReason());
+                    ErrorResolverKt.initiateFromBackgroundBlocking(
+                            noResolution,
+                            context,
+                            account,
+                            () -> authManager.requestAuth(legacy)
+                    );
+                    throw new AuthManager.AuthResolutionException(errorName, noResolution, e);
                 }
                 if (errorResolution != null) {
                     AuthResponse response = ErrorResolverKt.initiateFromBackgroundBlocking(
